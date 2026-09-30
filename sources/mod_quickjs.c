@@ -423,16 +423,19 @@ static JSValue js_chat_send(JSContext *ctx, JSValueConst this_val, int argc, JSV
         return JS_UNDEFINED;
     }
 
-    if(argc < 4 || QJS_IS_NULL(argv[0]) || QJS_IS_NULL(argv[1]) || QJS_IS_NULL(argv[2]) || QJS_IS_NULL(argv[3])) {
+    if(argc < 3 || QJS_IS_NULL(argv[0]) || QJS_IS_NULL(argv[2]) || QJS_IS_NULL(argv[3])) {
         return JS_ThrowTypeError(ctx, "chatSend(protocol, from, to, message)");
     }
 
     proto = JS_ToCString(ctx, argv[0]);
-    from = JS_ToCString(ctx, argv[1]);
     to = JS_ToCString(ctx, argv[2]);
     msg = JS_ToCString(ctx, argv[3]);
 
-    if(switch_core_chat_send_args(proto, "global", from, to, "", msg, NULL, "", SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
+    if(!QJS_IS_NULL(argv[1])) {
+        from = JS_ToCString(ctx, argv[1]);
+    }
+
+    if(switch_core_chat_send_args(proto, "global", !zstr(from) ? from : script->chat_id, to, "", msg, NULL, "", SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
         ret = JS_TRUE;
     }
 
@@ -644,6 +647,7 @@ static switch_status_t script_launch(switch_core_session_t *session, char *scrip
     script->path = switch_core_strdup(pool, script_path_local);
     script->name = basename(script->path);
     script->args = (!zstr(script_args_local) ? switch_core_strdup(pool, script_args_local) : NULL);
+    script->chat_id = switch_core_sprintf(pool, "%s@%s", script->id, QJS_CHAT_PROTO);
     script->session_id = (session ? switch_core_session_get_uuid(session) : NULL);
     script->session = session;
 
@@ -975,13 +979,12 @@ static switch_status_t xxx_chat_api(switch_event_t *message_event) {
     switch_status_t status = SWITCH_STATUS_FALSE;
     const char *to = switch_event_get_header(message_event, "to");      // scriptId or id@qjs
     const char *from = switch_event_get_header(message_event, "from");
-    const char *from_title = switch_event_get_header(message_event, "from_title");
     const char *body = switch_event_get_body(message_event);
     char *alt_to = NULL;
     script_t *script = NULL;
 
     if(zstr(to) || zstr(body) || zstr(from)) {
-        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Invalid chat message (to|from|bosy)\n");
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Invalid parameter: to or from or body\n");
         return SWITCH_STATUS_FALSE;
     }
 
@@ -999,20 +1002,22 @@ static switch_status_t xxx_chat_api(switch_event_t *message_event) {
 
     if((script = script_lookup(alt_to ? alt_to : (char *)to, SWITCH_TRUE))) {
         if(script->chat_queue_ref && script->fl_ready && !script->fl_destroyed) {
-            js_chat_message_t *msg = NULL;
+            cJSON *jdata = NULL;
 
-            if(js_chat_message_alloc(&msg, from, from_title, body, body ? strlen(body) : 0) == SWITCH_STATUS_SUCCESS) {
+            if((status = switch_event_serialize_json_obj(message_event, &jdata)) != SWITCH_STATUS_SUCCESS || !jdata) {
+                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unable to serialize event\n");
+                goto out;
+            }
 
-                switch_mutex_lock(script->mutex_chat);
-                if(script->chat_queue_ref) {
-                    status = switch_queue_trypush(script->chat_queue_ref, msg);
-                }
-                switch_mutex_unlock(script->mutex_chat);
+            switch_mutex_lock(script->mutex_chat);
+            if(script->chat_queue_ref) {
+                status = switch_queue_trypush(script->chat_queue_ref, jdata);
+            }
+            switch_mutex_unlock(script->mutex_chat);
 
-                if(status != SWITCH_STATUS_SUCCESS) {
-                    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Chat queue is full (%s)\n", script->id);
-                    js_chat_message_free(&msg);
-                }
+            if(status != SWITCH_STATUS_SUCCESS) {
+                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Queue is full (%s)\n", script->id);
+                cJSON_Delete(jdata);
             }
         }
         script_sem_release(script);
@@ -1020,6 +1025,7 @@ static switch_status_t xxx_chat_api(switch_event_t *message_event) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Script is not started (%s)\n", alt_to ? alt_to : to);
     }
 
+out:
     switch_safe_free(alt_to);
     return status;
 }
@@ -1043,7 +1049,6 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_quickjs_load) {
     globals.cfg_rt_mem_limit = 0;
     globals.cfg_rt_mem_limit = 0;
 
-    /* xml config */
     if((xml = switch_xml_open_cfg(CONFIG_NAME, &cfg, NULL)) == NULL) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unable to open config (%s)\n", CONFIG_NAME);
         switch_goto_status(SWITCH_STATUS_GENERR, done);
@@ -1059,18 +1064,6 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_quickjs_load) {
             } else if(!strcasecmp(var, "rt-memory-limit")) {
                 size_t x = atoi(val);
                 if(x > 0) globals.cfg_rt_mem_limit = x * 1024 * 1024;
-            }
-        }
-    }
-    if((xml_scripts = switch_xml_child(cfg, "autoload-scripts"))) {
-        for(xml_script = switch_xml_child(xml_scripts, "script"); xml_script; xml_script = xml_script->next) {
-            char *path = (char *) switch_xml_attr_soft(xml_script, "path");
-            char *args = (char *) switch_xml_attr_soft(xml_script, "args");
-
-            if(!zstr(path)) {
-                if(script_launch(NULL, path, args, NULL, true) != SWITCH_STATUS_SUCCESS) {
-                    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Unable to launch script (%s)", path);
-                }
             }
         }
     }
@@ -1090,6 +1083,18 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_quickjs_load) {
 #endif
     switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "(C)2019-2026 akstel.org\n");
 
+    if((xml_scripts = switch_xml_child(cfg, "start-scripts"))) {
+        for(xml_script = switch_xml_child(xml_scripts, "script"); xml_script; xml_script = xml_script->next) {
+            char *path = (char *) switch_xml_attr_soft(xml_script, "path");
+            char *args = (char *) switch_xml_attr_soft(xml_script, "args");
+
+            if(!zstr(path)) {
+                if(script_launch(NULL, path, args, NULL, true) != SWITCH_STATUS_SUCCESS) {
+                    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Unable to start script (%s)", path);
+                }
+            }
+        }
+    }
 done:
     if(xml) {
         switch_xml_free(xml);

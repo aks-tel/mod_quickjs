@@ -42,7 +42,7 @@
 #define JID_NONE            0x0
 #define QJS_CHAT_PROTO      "QJS"
 
-#define MOD_VERSION         "v1.8.1b"
+#define MOD_VERSION         "v1.8.1d"
 // #define MOD_QUICKJS_DEBUG
 
 typedef JSModuleDef *(JSInitModuleFunc)(JSContext *ctx, const char *module_name);
@@ -69,10 +69,11 @@ typedef struct {
     char                    *id;
     char                    *name;
     char                    *path;
+    char                    *chat_id;           // id@qjs
     char                    *script_buf;
     char                    *args;
     const char              *session_id;
-    switch_queue_t          *chat_queue_ref; // refs: js_chat_t->queue
+    switch_queue_t          *chat_queue_ref;    // refs: js_chat_t->queue
     switch_memory_pool_t    *pool;
     switch_mutex_t          *mutex;
     switch_mutex_t          *mutex_chat;

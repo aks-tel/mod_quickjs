@@ -31,11 +31,10 @@ static JSValue js_chat_contructor(JSContext *ctx, JSValueConst new_target, int a
 static void js_chat_finalizer(JSRuntime *rt, JSValue val);
 
 static void queue_clean(switch_queue_t *queue) {
-    js_chat_message_t *data = NULL;
-
     if(queue) {
+        cJSON *data = NULL;
         while(switch_queue_trypop(queue, (void *)&data) == SWITCH_STATUS_SUCCESS) {
-            if(data) { js_chat_message_free(&data); }
+            if(data) { cJSON_Delete(data); }
         }
     }
 }
@@ -62,65 +61,72 @@ static JSValue js_chat_property_set(JSContext *ctx, JSValueConst this_val, JSVal
     return JS_FALSE;
 }
 
-// getMessage()
+// getMessage(allProps true|false)
 static JSValue js_chat_get_message(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     js_chat_t *js_chat = JS_GetOpaque2(ctx, this_val, js_chat_get_classid(ctx));
-    js_chat_message_t *msg = NULL;
+    cJSON *jdata = NULL, *jiter = NULL, *jbody = NULL, *jtime = NULL;
+    cJSON *jfrom = NULL, *jfrom_title = NULL, *jto = NULL, *jtype = NULL;
     JSValue ret_obj = JS_UNDEFINED;
+    bool all_props = false;
 
     CHAT_SANITY_CHECK();
 
-    if(switch_queue_trypop(js_chat->inq, (void *)&msg) == SWITCH_STATUS_SUCCESS) {
-        if(msg) {
-            ret_obj = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, ret_obj, "class",JS_NewString(ctx, "ChatMessage"));
-            JS_SetPropertyStr(ctx, ret_obj, "from", msg->from ? JS_NewString(ctx, msg->from) : JS_NULL);
-            JS_SetPropertyStr(ctx, ret_obj, "fromTitle", msg->from_title ? JS_NewString(ctx, msg->from_title) : JS_NULL);
-            JS_SetPropertyStr(ctx, ret_obj, "body", msg->body ? JS_NewStringLen(ctx, msg->body, msg->body_len) : JS_NULL);
+    if(argc || JS_IsBool(argv[0])) {
+        all_props = JS_ToBool(ctx, argv[0]);
+    }
 
-            js_chat_message_free(&msg);
+    if(switch_queue_trypop(js_chat->inq, (void *)&jdata) == SWITCH_STATUS_SUCCESS) {
+        if(jdata) {
+            ret_obj = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, ret_obj, "class", JS_NewString(ctx, "ChatMessage"));
+
+            if((jtime = cJSON_GetObjectItem(jdata, "time"))) {
+                char *txt = cJSON_GetStringValue(jtime);
+                JS_SetPropertyStr(ctx, ret_obj, "time", !zstr(txt) ? JS_NewUint32(ctx, atoi(txt)) : JS_NewUint32(ctx, 0));
+            } else {
+                JS_SetPropertyStr(ctx, ret_obj, "time", JS_NewUint32(ctx, 0));
+            }
+
+            if((jfrom = cJSON_GetObjectItem(jdata, "from"))) {
+                char *txt = cJSON_GetStringValue(jfrom);
+                JS_SetPropertyStr(ctx, ret_obj, "from", !zstr(txt) ? JS_NewString(ctx, txt) : JS_NULL);
+            }
+
+            if((jto = cJSON_GetObjectItem(jdata, "to"))) {
+                char *txt = cJSON_GetStringValue(jto);
+                JS_SetPropertyStr(ctx, ret_obj, "to", !zstr(txt) ? JS_NewString(ctx, txt) : JS_NULL);
+            }
+
+            if((jbody = cJSON_GetObjectItem(jdata, "_body"))) {
+                char *txt = cJSON_GetStringValue(jbody);
+                JS_SetPropertyStr(ctx, ret_obj, "body", !zstr(txt) ? JS_NewString(ctx, txt) : JS_NULL);
+            }
+
+            if(!all_props) {
+                if((jfrom_title = cJSON_GetObjectItem(jdata, "from_title"))) {
+                    char *txt = cJSON_GetStringValue(jfrom_title);
+                    JS_SetPropertyStr(ctx, ret_obj, "from_title", !zstr(txt) ? JS_NewString(ctx, txt) : JS_NULL);
+                }
+            } else {
+                cJSON_ArrayForEach(jiter, jdata) {
+                    if(jiter->string && (strstr(jiter->string, "from_") || strstr(jiter->string, "to_"))) {
+                        char *txt = cJSON_GetStringValue(jiter);
+                        JS_SetPropertyStr(ctx, ret_obj, jiter->string, !zstr(txt) ? JS_NewString(ctx, txt) : JS_NULL);
+                    }
+                }
+            }
+
+            cJSON_Delete(jdata);
         }
     }
 
     return ret_obj;
 }
 
-// send(protocol, to, message)
+// send(protocol, from, to, message)
 static JSValue js_chat_send(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     js_chat_t *js_chat = JS_GetOpaque2(ctx, this_val, js_chat_get_classid(ctx));
     script_t *script = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
-    const char *proto = NULL;
-    const char *to = NULL;
-    const char *msg = NULL;
-    JSValue ret = JS_FALSE;
-
-    CHAT_SANITY_CHECK();
-    if(!script) {
-        return JS_ThrowTypeError(ctx, "script == NULL");
-    }
-
-    if(argc < 3 || QJS_IS_NULL(argv[0]) || QJS_IS_NULL(argv[1]) || QJS_IS_NULL(argv[2])) {
-        return JS_ThrowTypeError(ctx, "send(protocol, to, message)");
-    }
-
-    proto = JS_ToCString(ctx, argv[0]);
-    to = JS_ToCString(ctx, argv[1]);
-    msg = JS_ToCString(ctx, argv[2]);
-
-    if(switch_core_chat_send_args(proto, "global", script->id, to, "", msg, NULL, "", SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
-        ret = JS_TRUE;
-    }
-
-    JS_FreeCString(ctx, proto);
-    JS_FreeCString(ctx, to);
-    JS_FreeCString(ctx, msg);
-
-    return ret;
-}
-
-// sendEx(protocol, from, to, message)
-static JSValue js_chat_send_ex(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    js_chat_t *js_chat = JS_GetOpaque2(ctx, this_val, js_chat_get_classid(ctx));
     const char *proto = NULL;
     const char *from = NULL;
     const char *to = NULL;
@@ -129,16 +135,19 @@ static JSValue js_chat_send_ex(JSContext *ctx, JSValueConst this_val, int argc, 
 
     CHAT_SANITY_CHECK();
 
-    if(argc < 4 || QJS_IS_NULL(argv[0]) || QJS_IS_NULL(argv[1]) || QJS_IS_NULL(argv[2]) || QJS_IS_NULL(argv[3])) {
-        return JS_ThrowTypeError(ctx, "sendEx(protocol, from, to, message)");
+    if(argc < 3 || QJS_IS_NULL(argv[0]) || QJS_IS_NULL(argv[2]) || QJS_IS_NULL(argv[3])) {
+        return JS_ThrowTypeError(ctx, "send(protocol, from, to, message)");
     }
 
     proto = JS_ToCString(ctx, argv[0]);
-    from = JS_ToCString(ctx, argv[1]);
     to = JS_ToCString(ctx, argv[2]);
     msg = JS_ToCString(ctx, argv[3]);
 
-    if(switch_core_chat_send_args(proto, "global", from, to, "", msg, NULL, "", SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
+    if(!QJS_IS_NULL(argv[1])) {
+        from = JS_ToCString(ctx, argv[1]);
+    }
+
+    if(switch_core_chat_send_args(proto, "global", !zstr(from) ? from : script->chat_id, to, "", msg, NULL, "", SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
         ret = JS_TRUE;
     }
 
@@ -147,7 +156,88 @@ static JSValue js_chat_send_ex(JSContext *ctx, JSValueConst this_val, int argc, 
     JS_FreeCString(ctx, to);
     JS_FreeCString(ctx, msg);
 
-    return JS_UNDEFINED;
+    return ret;
+}
+
+// sendEx(protocol, messageProps)
+static JSValue js_chat_send_ex(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    js_chat_t *js_chat = JS_GetOpaque2(ctx, this_val, js_chat_get_classid(ctx));
+    script_t *script = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    const char *proto = NULL;
+    const char *tskey = NULL;
+    const char *tsval = NULL;
+    uint32_t len, i;
+    bool terror = false;
+    JSValue ret = JS_FALSE;
+    JSValueConst msg_obj;
+    JSValue tval;
+    JSValue tkey;
+    JSPropertyEnum *tab;
+    switch_event_t *emsg = NULL;
+
+    CHAT_SANITY_CHECK();
+    if(!script) {
+        return JS_ThrowTypeError(ctx, "script == NULL");
+    }
+
+    if(argc < 2 || QJS_IS_NULL(argv[0]) || QJS_IS_NULL(argv[1]) || !JS_IsObject(argv[1])) {
+        return JS_ThrowTypeError(ctx, "sendEx(protocol, messageProps)");
+    }
+
+    msg_obj = argv[1];
+    proto = JS_ToCString(ctx, argv[0]);
+
+    if(JS_GetOwnPropertyNames(ctx, &tab, &len, msg_obj, JS_GPN_STRING_MASK) < 0) {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unable to get properties\n");
+        goto out;
+    }
+
+    if(len > 0 && switch_event_create(&emsg, SWITCH_EVENT_MESSAGE) == SWITCH_STATUS_SUCCESS) {
+        for(i = 0; i < len; i++) {
+            tval = JS_GetProperty(ctx, msg_obj, tab[i].atom);
+            if(JS_IsException(tval)) {
+                terror = true;
+                break;
+            }
+
+            tsval = JS_ToCString(ctx, tval);
+            JS_FreeValue(ctx, tval);
+
+            if(!(tskey = JS_AtomToCString(ctx, tab[i].atom))) {
+                JS_FreeCString(ctx, tsval);
+                terror = true;
+                break;
+            }
+
+            switch_event_add_header_string(emsg, SWITCH_STACK_BOTTOM, tskey, tsval);
+
+            JS_FreeCString(ctx, tskey);
+            JS_FreeCString(ctx, tsval);
+        }
+    } else {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "switch_event_create() failed\n");
+    }
+
+    if(emsg && !terror) {
+        if(switch_core_chat_send(proto, emsg) == SWITCH_STATUS_SUCCESS) {
+            ret = JS_TRUE;
+        } else {
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "switch_core_chat_send() failed\n");
+            switch_event_destroy(&emsg);
+        }
+    }
+
+    if(tab) {
+        for(i = 0; i < len; i++) {
+            JS_FreeAtom(ctx, tab[i].atom);
+        }
+        js_free(ctx, tab);
+    }
+
+out:
+    JS_FreeCString(ctx, proto);
+
+    return ret;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -175,9 +265,9 @@ static void js_chat_finalizer(JSRuntime *rt, JSValue val) {
 #endif
 
     if(js_chat->inq) {
-        js_chat_message_t *data = NULL;
-        while(switch_queue_trypop(js_chat->inq, (void *)&data) == SWITCH_STATUS_SUCCESS) {
-            if(data) { js_chat_message_free(&data); }
+        cJSON *jdata = NULL;
+        while(switch_queue_trypop(js_chat->inq, (void *)&jdata) == SWITCH_STATUS_SUCCESS) {
+            if(jdata) { cJSON_Delete(jdata); }
         }
     }
 
@@ -310,35 +400,5 @@ switch_status_t js_chat_class_register(JSContext *ctx, JSValue global_obj, JSCla
 
     JS_SetPropertyStr(ctx, global_obj, CLASS_NAME, obj_class);
 
-    return SWITCH_STATUS_SUCCESS;
-}
-
-switch_status_t js_chat_message_free(js_chat_message_t **msg) {
-    js_chat_message_t *msg_ref = msg ? *msg : NULL;
-
-    if(msg_ref) {
-        switch_safe_free(msg_ref->from);
-        switch_safe_free(msg_ref->body);
-        switch_safe_free(msg_ref);
-        *msg =  NULL;
-    }
-
-    return SWITCH_STATUS_SUCCESS;
-}
-
-switch_status_t js_chat_message_alloc(js_chat_message_t **msg, const char *from, const char *from_title, const char *body, uint32_t body_len) {
-    js_chat_message_t *msg_local = NULL;
-
-    switch_zmalloc(msg_local, sizeof(js_chat_message_t));
-    msg_local->from = !zstr(from) ? strdup(from) : NULL;
-    msg_local->from_title = !zstr(from_title) ? strdup(from_title) : NULL;
-
-    if(!zstr(body) && body_len) {
-        switch_malloc(msg_local->body, body_len);
-        memcpy(msg_local->body, body, body_len);
-        msg_local->body_len = body_len;
-    }
-
-    *msg = msg_local;
     return SWITCH_STATUS_SUCCESS;
 }
