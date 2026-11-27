@@ -6,6 +6,7 @@
 </p>
 
 ## version 1.8
+ - added reference manuals: Global functions (<a href="https://akstel.org/files/fs_mod_quuckjs/v1.8.1_system_refs.html">html</a> / <a href="https://akstel.org/files/fs_mod_quuckjs/v1.8.1_Global_API_Reference.pdf">pdf</a>), Classes (<a href="https://akstel.org/files/fs_mod_quuckjs/v1.8.1_classes_refs.html">html</a> / <a href="https://akstel.org/files/fs_mod_quuckjs/v1.8.1_Classes_Reference.pdf">pdf</a>)
  - added new classes: chat, json-rpc (see: chat-test.js, json-rpc.js) <br>
  - fixed some bugs
 
